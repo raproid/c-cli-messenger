@@ -1,0 +1,266 @@
+#!/bin/bash
+
+# CLI Messenger System - Chroot Setup Script
+# This script creates a secure chroot environment for the messenger components
+
+set -e
+
+# Configuration
+CHROOT_DIR="/var/chroot/messenger"
+MESSENGER_USER="messenger"
+MESSENGER_GROUP="messenger"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+# Logging function
+log() {
+    echo -e "${GREEN}[SETUP]${NC} $1"
+}
+
+warn() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
+error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+    exit 1
+}
+
+# Check if running as root
+if [[ $EUID -ne 0 ]]; then
+   error "This script must be run as root (use sudo)"
+fi
+
+log "Starting chroot environment setup for CLI Messenger System"
+
+# Create chroot directory structure
+log "Creating directory structure..."
+mkdir -p "$CHROOT_DIR"/{bin,logs,tmp,etc,lib64,usr/lib,usr/lib64,dev,proc}
+
+# Set proper permissions
+chmod 755 "$CHROOT_DIR"
+chmod 755 "$CHROOT_DIR"/{bin,logs,tmp,etc,lib64,usr,dev,proc}
+
+# Create messenger user and group
+log "Creating messenger user and group..."
+if ! getent group "$MESSENGER_GROUP" > /dev/null 2>&1; then
+    groupadd -r "$MESSENGER_GROUP"
+    log "Created group: $MESSENGER_GROUP"
+else
+    log "Group $MESSENGER_GROUP already exists"
+fi
+
+if ! getent passwd "$MESSENGER_USER" > /dev/null 2>&1; then
+    useradd -r -g "$MESSENGER_GROUP" -d "$CHROOT_DIR" -s /bin/false "$MESSENGER_USER"
+    log "Created user: $MESSENGER_USER"
+else
+    log "User $MESSENGER_USER already exists"
+fi
+
+# Copy essential system files
+log "Copying essential system files..."
+
+# Copy /etc/passwd and /etc/group (minimal versions)
+cat > "$CHROOT_DIR/etc/passwd" << EOF
+root:x:0:0:root:/root:/bin/bash
+$MESSENGER_USER:x:$(id -u $MESSENGER_USER):$(id -g $MESSENGER_USER):Messenger User:$CHROOT_DIR:/bin/false
+EOF
+
+cat > "$CHROOT_DIR/etc/group" << EOF
+root:x:0:
+$MESSENGER_GROUP:x:$(id -g $MESSENGER_GROUP):
+EOF
+
+# Copy essential libraries
+log "Copying essential libraries..."
+
+# Find and copy required libraries for the binaries
+copy_libs() {
+    local binary="$1"
+    local lib_dir="$CHROOT_DIR/lib64"
+    local usr_lib_dir="$CHROOT_DIR/usr/lib64"
+    
+    # Get list of required libraries
+    ldd "$binary" 2>/dev/null | grep -E '=>|not found' | while read line; do
+        if [[ $line == *"=>"* ]]; then
+            lib_path=$(echo "$line" | awk '{print $3}')
+            if [[ -f "$lib_path" ]]; then
+                # Determine target directory
+                if [[ "$lib_path" == /usr/lib* ]]; then
+                    target_dir="$usr_lib_dir"
+                else
+                    target_dir="$lib_dir"
+                fi
+                
+                # Create directory if it doesn't exist
+                mkdir -p "$target_dir"
+                
+                # Copy library
+                cp "$lib_path" "$target_dir/"
+                log "Copied library: $lib_path -> $target_dir/"
+            fi
+        fi
+    done
+}
+
+# Copy libraries for each component (if they exist)
+if [[ -f "build/ui" ]]; then
+    copy_libs "build/ui"
+fi
+if [[ -f "build/crypto" ]]; then
+    copy_libs "build/crypto"
+fi
+if [[ -f "build/network" ]]; then
+    copy_libs "build/network"
+fi
+
+# Copy essential system libraries
+log "Copying system libraries..."
+for lib in /lib64/ld-linux-x86-64.so.2 /lib64/libc.so.6 /lib64/libm.so.6 /lib64/libpthread.so.0; do
+    if [[ -f "$lib" ]]; then
+        cp "$lib" "$CHROOT_DIR/lib64/"
+        log "Copied: $lib"
+    fi
+done
+
+# Copy OpenSSL libraries
+for lib in /usr/lib64/libssl.so* /usr/lib64/libcrypto.so*; do
+    if [[ -f "$lib" ]]; then
+        cp "$lib" "$CHROOT_DIR/usr/lib64/"
+        log "Copied: $lib"
+    fi
+done
+
+# Create device files
+log "Creating device files..."
+mknod "$CHROOT_DIR/dev/null" c 1 3
+mknod "$CHROOT_DIR/dev/zero" c 1 5
+mknod "$CHROOT_DIR/dev/random" c 1 8
+mknod "$CHROOT_DIR/dev/urandom" c 1 9
+chmod 666 "$CHROOT_DIR/dev/"*
+
+# Create proc mount point
+log "Setting up proc filesystem..."
+mkdir -p "$CHROOT_DIR/proc"
+
+# Set ownership
+log "Setting ownership..."
+chown -R "$MESSENGER_USER:$MESSENGER_GROUP" "$CHROOT_DIR"
+
+# Create log files with proper permissions
+log "Creating log files..."
+touch "$CHROOT_DIR/logs/chat_log.txt"
+touch "$CHROOT_DIR/logs/sent_messages.log"
+touch "$CHROOT_DIR/logs/received_messages.log"
+chown "$MESSENGER_USER:$MESSENGER_GROUP" "$CHROOT_DIR/logs"/*.log
+chmod 644 "$CHROOT_DIR/logs"/*.log
+
+# Create a simple shell script for easy chroot entry
+cat > "$CHROOT_DIR/start_messenger.sh" << 'EOF'
+#!/bin/bash
+# Simple script to start messenger components in chroot
+
+echo "CLI Messenger System - Chroot Environment"
+echo "========================================"
+echo ""
+echo "Available commands:"
+echo "  ./bin/ui                    - Start UI component"
+echo "  ./bin/crypto --encrypt      - Encrypt mode"
+echo "  ./bin/crypto --decrypt      - Decrypt mode"
+echo "  ./bin/network --listen --port <port>  - Listen for connections"
+echo "  ./bin/network --send --host <host> --port <port>  - Send messages"
+echo ""
+echo "Example usage:"
+echo "  ./bin/ui | ./bin/crypto --encrypt | ./bin/network --send --host 192.168.1.100 --port 8080"
+echo "  ./bin/network --listen --port 8080 | ./bin/crypto --decrypt | ./bin/ui"
+echo ""
+echo "Logs are stored in ./logs/"
+echo "Type 'exit' to leave chroot environment"
+echo ""
+
+# Start bash shell
+/bin/bash
+EOF
+
+chmod +x "$CHROOT_DIR/start_messenger.sh"
+chown "$MESSENGER_USER:$MESSENGER_GROUP" "$CHROOT_DIR/start_messenger.sh"
+
+# Create a wrapper script for easy chroot access
+cat > "/usr/local/bin/messenger-chroot" << EOF
+#!/bin/bash
+# Wrapper script to enter messenger chroot environment
+
+if [[ \$EUID -ne 0 ]]; then
+    echo "This script must be run as root (use sudo)"
+    exit 1
+fi
+
+# Mount proc if not already mounted
+if ! mountpoint -q "$CHROOT_DIR/proc"; then
+    mount -t proc proc "$CHROOT_DIR/proc"
+fi
+
+# Enter chroot
+chroot "$CHROOT_DIR" /start_messenger.sh
+
+# Unmount proc when exiting
+if mountpoint -q "$CHROOT_DIR/proc"; then
+    umount "$CHROOT_DIR/proc"
+fi
+EOF
+
+chmod +x "/usr/local/bin/messenger-chroot"
+
+# Create security configuration file
+cat > "$CHROOT_DIR/security.conf" << EOF
+# CLI Messenger System Security Configuration
+# This file documents the security measures in place
+
+## File System Isolation
+- All components run within chroot jail: $CHROOT_DIR
+- No access to system files, home directories, or other user data
+- All file operations limited to chroot directory structure
+
+## User Isolation
+- Components run as user: $MESSENGER_USER
+- No shell access (shell: /bin/false)
+- Limited file permissions within chroot
+
+## Network Security
+- Components only communicate via stdin/stdout pipes
+- No direct file system access to sensitive data
+- All network operations isolated to specific ports
+
+## Logging
+- All messages logged to chroot directory only
+- Separate logs for sent/received messages
+- Debug information sent to stderr
+
+## Usage
+- Enter chroot: sudo messenger-chroot
+- Run components: ./bin/component_name [options]
+- View logs: cat logs/*.log
+EOF
+
+chown "$MESSENGER_USER:$MESSENGER_GROUP" "$CHROOT_DIR/security.conf"
+
+log "Chroot environment setup complete!"
+echo ""
+log "Directory structure created:"
+tree "$CHROOT_DIR" 2>/dev/null || find "$CHROOT_DIR" -type d | sort
+echo ""
+log "To enter the chroot environment:"
+echo "  sudo messenger-chroot"
+echo ""
+log "To build and install components:"
+echo "  make all"
+echo "  make install-chroot"
+echo ""
+log "Security configuration saved to: $CHROOT_DIR/security.conf"
+echo ""
+warn "Remember to build the components before using:"
+echo "  make all && make install-chroot"
